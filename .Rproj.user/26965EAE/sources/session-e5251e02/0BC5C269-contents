@@ -1,0 +1,255 @@
+# ============================================================
+# 0) LIBRAIRIES
+# ============================================================
+library(Seurat)
+library(DoubletFinder)
+
+# ============================================================
+# 1) LOAD 10X DATA
+# ============================================================
+pbmmc1.data <- Read10X("data/control/PBMMC 1/")
+pbmmc2.data <- Read10X("data//control/PBMMC 2/")
+pbmmc3.data <- Read10X("data/control/PBMMC 3/")
+patient.data <- Read10X("data/patient/filtered_feature_bc_matrix/")
+
+# ============================================================
+# 2) CREATE SEURAT OBJECTS
+# ============================================================
+pbmmc1 <- CreateSeuratObject(pbmmc1.data, project="PBMMC1", min.cells=3, min.features=200)
+pbmmc2 <- CreateSeuratObject(pbmmc2.data, project="PBMMC2", min.cells=3, min.features=200)
+pbmmc3 <- CreateSeuratObject(pbmmc3.data, project="PBMMC3", min.cells=3, min.features=200)
+patient <- CreateSeuratObject(patient.data, project="PAT", min.cells=3, min.features=200)
+
+# ============================================================
+# 3) QC: percent.mt + filtering
+# ============================================================
+pbmmc1[["percent.mt"]] <- PercentageFeatureSet(pbmmc1, pattern="^MT-")
+pbmmc2[["percent.mt"]] <- PercentageFeatureSet(pbmmc2, pattern="^MT-")
+pbmmc3[["percent.mt"]] <- PercentageFeatureSet(pbmmc3, pattern="^MT-")
+patient[["percent.mt"]] <- PercentageFeatureSet(patient, pattern="^MT-")
+
+# Filtering (CTRL)
+pbmmc1 <- subset(pbmmc1, subset = nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 25)
+pbmmc2 <- subset(pbmmc2, subset = nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 25)
+pbmmc3 <- subset(pbmmc3, subset = nFeature_RNA > 200 & nFeature_RNA < 6000 & percent.mt < 25)
+
+# Filtering (PAT)
+patient <- subset(patient, subset = nFeature_RNA > 200 & nFeature_RNA < 5500 & percent.mt < 20)
+
+# ============================================================
+# 4) RENAME CELLS (éviter collisions)
+# ============================================================
+pbmmc1 <- RenameCells(pbmmc1, add.cell.id="PB1")
+pbmmc2 <- RenameCells(pbmmc2, add.cell.id="PB2")
+pbmmc3 <- RenameCells(pbmmc3, add.cell.id="PB3")
+patient <- RenameCells(patient, add.cell.id="PAT")
+
+# ============================================================
+# 5) SCTransform (par dataset)
+# ============================================================
+pbmmc1 <- SCTransform(pbmmc1, vars.to.regress="percent.mt", verbose=TRUE, variable.features.n=3000)
+pbmmc2 <- SCTransform(pbmmc2, vars.to.regress="percent.mt", verbose=TRUE, variable.features.n=3000)
+pbmmc3 <- SCTransform(pbmmc3, vars.to.regress="percent.mt", verbose=TRUE, variable.features.n=3000)
+patient <- SCTransform(patient, vars.to.regress="percent.mt", verbose=TRUE, variable.features.n=3000)
+
+# ============================================================
+# 6) DOUBLETFINDER FUNCTION
+# ============================================================
+run_doubletfinder <- function(obj, pcs_use=1:15, res_use=0.5, doublet_rate=0.075){
+  
+  DefaultAssay(obj) <- "SCT"
+  obj <- RunPCA(obj, verbose = FALSE)
+  obj <- FindNeighbors(obj, dims = pcs_use)
+  obj <- FindClusters(obj, resolution = res_use)
+  obj <- RunUMAP(obj, dims = pcs_use)
+  
+  sweep.res <- DoubletFinder::paramSweep(obj, PCs = pcs_use, sct = TRUE)
+  sweep.stats <- DoubletFinder::summarizeSweep(sweep.res, GT = FALSE)
+  
+  sweep.stats$pK <- as.numeric(as.character(sweep.stats$pK))
+  pK_best <- sweep.stats$pK[which.max(sweep.stats$BCreal)]
+  
+  homotypic <- DoubletFinder::modelHomotypic(obj$seurat_clusters)
+  nExp <- round(doublet_rate * ncol(obj))
+  nExp.adj <- round(nExp * (1 - homotypic))
+  
+  obj <- DoubletFinder::doubletFinder(
+    obj, PCs = pcs_use, pN = 0.25, pK = pK_best,
+    nExp = nExp.adj, reuse.pANN = NULL, sct = TRUE
+  )
+  
+  df_col <- grep("^DF.classifications", colnames(obj@meta.data), value = TRUE)
+  df_col <- tail(df_col, 1)
+  
+  singlets <- subset(obj, cells = rownames(obj@meta.data)[obj@meta.data[[df_col]] == "Singlet"])
+  
+  return(list(obj=obj, singlets=singlets, df_col=df_col))
+}
+
+pcs_use <- 1:15
+res_use <- 0.5
+doublet_rate <- 0.075
+
+df_pb1 <- run_doubletfinder(pbmmc1, pcs_use, res_use, doublet_rate)
+df_pb2 <- run_doubletfinder(pbmmc2, pcs_use, res_use, doublet_rate)
+df_pb3 <- run_doubletfinder(pbmmc3, pcs_use, res_use, doublet_rate)
+df_pat <- run_doubletfinder(patient, pcs_use, res_use, doublet_rate)
+
+pbmmc1_singlets <- df_pb1$singlets
+pbmmc2_singlets <- df_pb2$singlets
+pbmmc3_singlets <- df_pb3$singlets
+patient_singlets <- df_pat$singlets
+
+ncol(pbmmc1_singlets)
+ncol(pbmmc2_singlets)
+ncol(pbmmc3_singlets)
+ncol(patient_singlets)
+
+# ============================================================
+# 7) MERGE FINAL (SINGLETs ONLY)
+# ============================================================
+merged_clean <- merge(
+  x = pbmmc1_singlets,
+  y = list(pbmmc2_singlets, pbmmc3_singlets, patient_singlets),
+  project = "CTRL3_PAT_clean"
+)
+
+# ============================================================
+# 8) CONDITION METADATA (CTRL vs PAT)
+# ============================================================
+merged_clean$condition <- ifelse(
+  merged_clean$orig.ident %in% c("PBMMC1","PBMMC2","PBMMC3"),
+  "CTRL",
+  "PAT"
+)
+
+merged_clean$condition <- factor(merged_clean$condition, levels = c("CTRL","PAT"))
+
+table(merged_clean$orig.ident)
+table(merged_clean$condition)
+
+# ============================================================
+# 9) PCA + CLUSTER + UMAP FINAL (SCT)
+# ============================================================
+DefaultAssay(merged_clean) <- "SCT"
+
+VariableFeatures(merged_clean) <- SelectIntegrationFeatures(
+  object.list = list(pbmmc1_singlets, pbmmc2_singlets, pbmmc3_singlets, patient_singlets),
+  nfeatures = 3000
+)
+
+merged_clean <- RunPCA(merged_clean, features = VariableFeatures(merged_clean), verbose = FALSE)
+
+ElbowPlot(merged_clean)
+
+dims_use <- 1:15
+merged_clean <- FindNeighbors(merged_clean, dims = dims_use)
+merged_clean <- FindClusters(merged_clean, resolution = 0.5)
+merged_clean <- RunUMAP(merged_clean, dims = dims_use)
+
+DimPlot(merged_clean, reduction="umap", label=TRUE) + NoLegend()
+DimPlot(merged_clean, reduction="umap", group.by="condition")
+
+# ============================================================
+# 10) SINGLE R ANNOTATION
+# ============================================================
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+BiocManager::install(c("SingleR","celldex","SingleCellExperiment"),
+                     ask = FALSE, update = FALSE)
+
+library(SingleR)
+library(celldex)
+library(SingleCellExperiment)
+
+DefaultAssay(merged_clean) <- "RNA"
+merged_clean[["RNA"]] <- JoinLayers(merged_clean[["RNA"]])
+merged_clean <- NormalizeData(merged_clean, verbose = FALSE)
+
+sce_test <- as.SingleCellExperiment(merged_clean, assay="RNA")
+
+ref.data <- HumanPrimaryCellAtlasData(ensembl = FALSE)
+
+common_genes <- intersect(rownames(sce_test), rownames(ref.data))
+length(common_genes)
+
+pred <- SingleR(
+  test = sce_test[common_genes, ],
+  assay.type.test = 1,
+  ref  = ref.data[common_genes, ],
+  labels = ref.data$label.main
+)
+
+merged_clean$SingleR_label <- pred$labels
+merged_clean$SingleR_pruned <- pred$pruned.labels
+
+table(merged_clean$SingleR_label)
+
+DimPlot(merged_clean, group.by="SingleR_label", label=TRUE, repel=TRUE) + NoLegend()
+
+# CTRL vs PAT panels
+DimPlot(merged_clean, group.by="SingleR_label", split.by="condition", repel=TRUE)
+
+#table des proportions cellulaires  
+tab <- table(merged_clean$SingleR_label, merged_clean$condition)
+prop.table(table(merged_clean$SingleR_label, merged_clean$condition), margin=2)
+prop_tab <- prop.table(tab, margin = 2)
+df_prop <- as.data.frame(prop_tab)
+colnames(df_prop) <- c("CellType", "Condition", "Proportion")
+
+# Plot
+ggplot(df_prop, aes(x = CellType, y = Proportion, fill = Condition)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme_minimal() +
+  labs(title = "Cell type proportions (SingleR) : CTRL vs PAT",
+       x = "Cell type",
+       y = "Proportion") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+# Assure-toi que SingleR_label existe
+Idents(merged_clean) <- "SingleR_label"
+
+# Séparer CTRL / PAT
+ctrl_obj <- subset(merged_clean, subset = condition == "CTRL")
+pat_obj  <- subset(merged_clean, subset = condition == "PAT")
+
+Idents(ctrl_obj) <- "SingleR_label"
+Idents(pat_obj)  <- "SingleR_label"
+
+# CTRL plot avec labels
+p_ctrl <- DimPlot(
+  ctrl_obj,
+  reduction = "umap",
+  label = TRUE,
+  repel = TRUE
+) +
+  ggtitle("CTRL (SingleR)") +
+  NoLegend()
+
+# PAT plot avec labels
+p_pat <- DimPlot(
+  pat_obj,
+  reduction = "umap",
+  label = TRUE,
+  repel = TRUE
+) +
+  ggtitle("PAT (SingleR)") +
+  NoLegend()
+
+p_ctrl
+p_pat
+
+FeaturePlot(merged_clean, features = c(
+  "CD3D","NKG7","MS4A1","LYZ",
+  "S100A8","MPO","HBB","PPBP"
+))
+# CD3D  Lymphocytes T (T cells)
+# NKG7	 NK cells + T cytotoxiques (CD8)
+# MS4A1  (CD20)	Lymphocytes B
+# LYZ	   Monocytes / cellules myéloïdes
+# S100A8 Neutrophiles (myéloïdes inflammatoires)
+# MPO   Myélocytes / neutrophiles immatures (granulocytes)
+# HBB 	Erythroblastes / lignée érythroïde
+# PPBP	Plaquettes / mégacaryocytes
